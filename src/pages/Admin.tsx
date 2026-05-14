@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { Link, useNavigate } from 'react-router-dom'
 import { motion, AnimatePresence } from 'framer-motion'
 import { BrowserMultiFormatReader } from '@zxing/library'
@@ -43,6 +43,25 @@ const TAB_LABELS: Record<TabKey, string> = {
   settings: 'Settings',
   audit: 'Audit Log',
   accounts: 'Accounts',
+}
+
+// Short codes for the dense permissions table in Accounts. Hover shows the
+// full label via title attribute — but a meaningful 3-char code reads better
+// than a generic 4-char prefix that strips meaning ("regi", "upda", "inqu").
+const TAB_SHORT: Record<TabKey, string> = {
+  registrations: 'REG',
+  updates: 'UPD',
+  inquiries: 'INQ',
+  checkin: 'CHK',
+  events: 'EVT',
+  scores: 'SCR',
+  volunteers: 'VOL',
+  winners: 'WIN',
+  blog: 'BLG',
+  team: 'TEAM',
+  settings: 'SET',
+  audit: 'LOG',
+  accounts: 'ACC',
 }
 
 // ─── Role presets ──────────────────────────────────────────────────────────
@@ -388,6 +407,8 @@ export function AdminPage() {
   const [showTeamForm, setShowTeamForm] = useState(false)
   const [editingTeam, setEditingTeam] = useState<Partial<TeamMember> | null>(null)
   const [savingTeam, setSavingTeam] = useState(false)
+  // Locks up/down arrows on the row being moved to prevent rapid-click races.
+  const [movingTeamId, setMovingTeamId] = useState<string | null>(null)
 
   // Audit
   const [auditActionFilter, setAuditActionFilter] = useState<string>('all')
@@ -1138,6 +1159,23 @@ export function AdminPage() {
     setTogglingEventId(null)
   }
 
+  // Hard-delete an event. Warns about cascade — if registrations/scores/winners
+  // FK to this event with ON DELETE RESTRICT, the DB will reject. We catch the
+  // error and surface it to the user rather than swallow it.
+  const deleteEvent = async (id: string, name: string) => {
+    if (!confirm(`Permanently delete "${name}"?\n\nThis can't be undone. If the event has registrations or scores, the delete will be blocked.`)) return
+    const { error: err } = await supabase.from('paradox_events').delete().eq('id', id)
+    if (err) {
+      toastError('Delete failed', err.message.includes('foreign')
+        ? 'Event has linked registrations, scores, or winners. Remove those first.'
+        : err.message)
+      return
+    }
+    setEventsFull((prev) => prev.filter((e) => e.id !== id))
+    success('Event deleted', name)
+    logAudit('delete_event', 'event', id, { name })
+  }
+
   // ---- actions: settings ----
   // Opens the "add new settings key" modal. The actual insert happens in
   // submitNewSettingKey() so the user gets a styled form + validation feedback
@@ -1262,6 +1300,8 @@ export function AdminPage() {
   // Bump sort_order up or down by swapping with the adjacent row in the same
   // group. Two writes per swap — small enough to not worry about batching.
   const moveTeamMember = async (id: string, direction: 'up' | 'down') => {
+    // Guard against rapid clicks that would interleave two swap writes.
+    if (movingTeamId) return
     const member = teamMembers.find((m) => m.id === id)
     if (!member) return
     const group = teamMembers
@@ -1273,24 +1313,29 @@ export function AdminPage() {
     const other = group[swapIdx]
     // Swap their sort_order values.
     const [a, b] = [member.sort_order, other.sort_order]
-    const { error: e1 } = await supabase
-      .from('paradox_team_members')
-      .update({ sort_order: b, updated_at: new Date().toISOString() })
-      .eq('id', member.id)
-    if (e1) { toastError('Move failed', e1.message); return }
-    const { error: e2 } = await supabase
-      .from('paradox_team_members')
-      .update({ sort_order: a, updated_at: new Date().toISOString() })
-      .eq('id', other.id)
-    if (e2) { toastError('Move failed', e2.message); return }
-    setTeamMembers((prev) =>
-      prev.map((m) => {
-        if (m.id === member.id) return { ...m, sort_order: b }
-        if (m.id === other.id) return { ...m, sort_order: a }
-        return m
-      }),
-    )
-    logAudit('reorder_team_member', 'team_member', id, { direction })
+    setMovingTeamId(id)
+    try {
+      const { error: e1 } = await supabase
+        .from('paradox_team_members')
+        .update({ sort_order: b, updated_at: new Date().toISOString() })
+        .eq('id', member.id)
+      if (e1) { toastError('Move failed', e1.message); return }
+      const { error: e2 } = await supabase
+        .from('paradox_team_members')
+        .update({ sort_order: a, updated_at: new Date().toISOString() })
+        .eq('id', other.id)
+      if (e2) { toastError('Move failed', e2.message); return }
+      setTeamMembers((prev) =>
+        prev.map((m) => {
+          if (m.id === member.id) return { ...m, sort_order: b }
+          if (m.id === other.id) return { ...m, sort_order: a }
+          return m
+        }),
+      )
+      logAudit('reorder_team_member', 'team_member', id, { direction })
+    } finally {
+      setMovingTeamId(null)
+    }
   }
 
   // ---- actions: role presets ----
@@ -1692,7 +1737,7 @@ export function AdminPage() {
 
             <div className="overflow-x-auto">
               <table className="w-full text-sm min-w-[900px]">
-                <thead>
+                <thead className="sticky top-0 bg-ink z-10">
                   <tr className="font-mono text-[10px] opacity-35 tracking-[0.12em] uppercase border-b border-bg/10">
                     {['Pin', 'Tag', 'Title', 'Event', 'Posted', '', ''].map((h, i) => (
                       <th key={i} className="text-left px-3 py-2.5 font-normal">{h}</th>
@@ -1766,7 +1811,7 @@ export function AdminPage() {
           <motion.div key="inquiries" {...tabAnim}>
             <div className="overflow-x-auto">
               <table className="w-full text-sm min-w-[1000px]">
-                <thead>
+                <thead className="sticky top-0 bg-ink z-10">
                   <tr className="font-mono text-[10px] opacity-35 tracking-[0.12em] uppercase border-b border-bg/10">
                     {['#', 'Company', 'Contact', 'Phone', 'Email', 'Tier', 'Status', 'Notes', 'Submitted'].map((h) => (
                       <th key={h} className="text-left px-3 py-2.5 font-normal">{h}</th>
@@ -2166,7 +2211,7 @@ export function AdminPage() {
             {/* Events table */}
             <div className="overflow-x-auto">
               <table className="w-full text-sm min-w-[1100px]">
-                <thead>
+                <thead className="sticky top-0 bg-ink z-10">
                   <tr className="font-mono text-[10px] opacity-35 tracking-[0.12em] uppercase border-b border-bg/10">
                     {['Name', 'Category', 'Date', 'Venue', 'Fee', 'Format', 'Cap', 'Active', ''].map((h) => (
                       <th key={h} className="text-left px-3 py-2.5 font-normal">{h}</th>
@@ -2229,12 +2274,21 @@ export function AdminPage() {
                             </button>
                           </td>
                           <td className="px-3 py-2.5">
-                            <button
-                              onClick={() => openEditEventForm(ev)}
-                              className="font-mono text-[10px] uppercase tracking-[0.08em] px-2 py-1 min-h-[32px] border border-bg/20 hover:border-c2 text-bg opacity-70 hover:opacity-100 active:scale-[0.96] transition"
-                            >
-                              Edit
-                            </button>
+                            <div className="flex gap-1.5">
+                              <button
+                                onClick={() => openEditEventForm(ev)}
+                                className="font-mono text-[10px] uppercase tracking-[0.08em] px-2 py-1 min-h-[32px] border border-bg/20 hover:border-c2 text-bg opacity-70 hover:opacity-100 active:scale-[0.96] transition"
+                              >
+                                Edit
+                              </button>
+                              <button
+                                onClick={() => deleteEvent(ev.id, ev.name)}
+                                className="font-mono text-[10px] uppercase tracking-[0.08em] px-2 py-1 min-h-[32px] border border-c1/30 text-c1/80 hover:bg-c1/15 hover:text-c1 active:scale-[0.96] transition"
+                                title="Delete event"
+                              >
+                                Del
+                              </button>
+                            </div>
                           </td>
                         </motion.tr>
                       )
@@ -2352,7 +2406,7 @@ export function AdminPage() {
 
             <div className="overflow-x-auto">
               <table className="w-full text-sm min-w-[900px]">
-                <thead>
+                <thead className="sticky top-0 bg-ink z-10">
                   <tr className="font-mono text-[10px] opacity-35 tracking-[0.12em] uppercase border-b border-bg/10">
                     {['Pos', 'Event', 'Team / Participant', 'School', 'Score', 'Round', ''].map((h, i) => (
                       <th key={i} className="text-left px-3 py-2.5 font-normal">{h}</th>
@@ -2389,6 +2443,7 @@ export function AdminPage() {
                           <td className="px-3 py-2.5 text-[13px]">{s.event_name}</td>
                           <td className="px-3 py-2.5">
                             <input
+                              key={`${s.id}-name-${s.team_name}`}
                               defaultValue={s.team_name}
                               onBlur={(e) => {
                                 if (e.target.value !== s.team_name)
@@ -2400,6 +2455,7 @@ export function AdminPage() {
                           <td className="px-3 py-2.5 text-[13px] opacity-80">{s.school}</td>
                           <td className="px-3 py-2.5">
                             <input
+                              key={`${s.id}-score-${s.score ?? ''}`}
                               defaultValue={s.score ?? ''}
                               onBlur={(e) => {
                                 if (e.target.value !== (s.score ?? ''))
@@ -2454,7 +2510,7 @@ export function AdminPage() {
             </div>
             <div className="overflow-x-auto">
               <table className="w-full text-sm min-w-[1000px]">
-                <thead>
+                <thead className="sticky top-0 bg-ink z-10">
                   <tr className="font-mono text-[10px] opacity-35 tracking-[0.12em] uppercase border-b border-bg/10">
                     {['#', 'Name', 'Email', 'Phone', 'School', 'Role', 'Available', 'Status', 'Notes'].map((h) => (
                       <th key={h} className="text-left px-3 py-2.5 font-normal">{h}</th>
@@ -2499,6 +2555,7 @@ export function AdminPage() {
                         </td>
                         <td className="px-3 py-2.5 min-w-[160px]">
                           <input
+                            key={`${v.id}-notes-${v.notes ?? ''}`}
                             type="text"
                             defaultValue={v.notes ?? ''}
                             onBlur={(e) => {
@@ -2634,7 +2691,7 @@ export function AdminPage() {
 
             <div className="overflow-x-auto">
               <table className="w-full text-sm min-w-[1000px]">
-                <thead>
+                <thead className="sticky top-0 bg-ink z-10">
                   <tr className="font-mono text-[10px] opacity-35 tracking-[0.12em] uppercase border-b border-bg/10">
                     {['#', 'Event', 'Rank', 'Winner', 'School', 'Prize', 'Published', ''].map((h) => (
                       <th key={h} className="text-left px-3 py-2.5 font-normal">{h}</th>
@@ -2653,6 +2710,7 @@ export function AdminPage() {
                         </td>
                         <td className="px-3 py-2.5">
                           <input
+                            key={`${w.id}-name-${w.winner_name}`}
                             defaultValue={w.winner_name}
                             onBlur={(e) => {
                               if (e.target.value !== w.winner_name)
@@ -2830,7 +2888,7 @@ export function AdminPage() {
 
             <div className="overflow-x-auto">
               <table className="w-full text-sm min-w-[1000px]">
-                <thead>
+                <thead className="sticky top-0 bg-ink z-10">
                   <tr className="font-mono text-[10px] opacity-35 tracking-[0.12em] uppercase border-b border-bg/10">
                     {['#', 'Title', 'Tag', 'Author', 'Views', 'Published', 'Posted', ''].map((h) => (
                       <th key={h} className="text-left px-3 py-2.5 font-normal">{h}</th>
@@ -3016,7 +3074,7 @@ export function AdminPage() {
                       {rows.map((m, idx) => (
                         <div
                           key={m.id}
-                          className="border border-bg/10 bg-bg/5 px-3 py-2.5 flex items-center gap-3"
+                          className="border border-bg/10 bg-bg/5 px-3 py-2.5 flex items-center gap-3 min-h-[56px]"
                         >
                           <div className="flex-1 min-w-0">
                             <div className="font-display text-[15px] leading-tight truncate">{m.name}</div>
@@ -3027,16 +3085,16 @@ export function AdminPage() {
                           <div className="flex items-center gap-1 shrink-0">
                             <button
                               onClick={() => moveTeamMember(m.id, 'up')}
-                              disabled={idx === 0}
-                              className="w-7 h-7 border border-bg/20 font-mono text-[12px] hover:bg-bg/10 active:scale-[0.96] transition-transform disabled:opacity-25"
+                              disabled={idx === 0 || movingTeamId !== null}
+                              className="w-7 h-7 border border-bg/20 font-mono text-[12px] hover:bg-bg/10 active:scale-[0.96] transition-transform disabled:opacity-25 disabled:cursor-not-allowed"
                               aria-label="Move up"
                             >
-                              ↑
+                              {movingTeamId === m.id ? '…' : '↑'}
                             </button>
                             <button
                               onClick={() => moveTeamMember(m.id, 'down')}
-                              disabled={idx === rows.length - 1}
-                              className="w-7 h-7 border border-bg/20 font-mono text-[12px] hover:bg-bg/10 active:scale-[0.96] transition-transform disabled:opacity-25"
+                              disabled={idx === rows.length - 1 || movingTeamId !== null}
+                              className="w-7 h-7 border border-bg/20 font-mono text-[12px] hover:bg-bg/10 active:scale-[0.96] transition-transform disabled:opacity-25 disabled:cursor-not-allowed"
                               aria-label="Move down"
                             >
                               ↓
@@ -3241,7 +3299,7 @@ export function AdminPage() {
             {/* Log table */}
             <div className="overflow-x-auto">
               <table className="w-full text-sm min-w-[800px]">
-                <thead>
+                <thead className="sticky top-0 bg-ink z-10">
                   <tr className="font-mono text-[10px] opacity-40 tracking-[0.1em] uppercase border-b border-bg/12">
                     <th className="text-left px-4 py-2.5 font-normal w-[130px]">When</th>
                     <th className="text-left px-4 py-2.5 font-normal">Who</th>
@@ -3265,9 +3323,8 @@ export function AdminPage() {
                       ? 'bg-bg/10 text-bg/60 border border-bg/20'
                       : 'bg-bg/10 text-bg/70 border border-bg/20'
                     return (
-                      <>
+                      <React.Fragment key={a.id}>
                         <tr
-                          key={a.id}
                           onClick={() => setAuditExpanded(isExpanded ? null : a.id)}
                           className="border-b border-bg/6 hover:bg-bg/5 cursor-pointer transition-colors"
                         >
@@ -3293,7 +3350,7 @@ export function AdminPage() {
                           </td>
                         </tr>
                         {isExpanded && a.details && (
-                          <tr key={`${a.id}-exp`} className="bg-bg/5 border-b border-bg/6">
+                          <tr className="bg-bg/5 border-b border-bg/6">
                             <td colSpan={5} className="px-4 py-3">
                               <div className="font-mono text-[10px] opacity-50 uppercase tracking-[0.08em] mb-1">full details</div>
                               <pre className="font-mono text-[11px] text-bg/80 whitespace-pre-wrap break-all bg-bg/5 px-3 py-2 border border-bg/10">
@@ -3305,7 +3362,7 @@ export function AdminPage() {
                             </td>
                           </tr>
                         )}
-                      </>
+                      </React.Fragment>
                     )
                   })}
                 </tbody>
@@ -3332,7 +3389,7 @@ export function AdminPage() {
               </h2>
               <div className="border border-bg/15 overflow-x-auto">
                 <table className="w-full min-w-[600px]">
-                  <thead>
+                  <thead className="sticky top-0 bg-ink z-10">
                     <tr className="font-mono text-[10px] uppercase tracking-[0.08em] opacity-40 border-b border-bg/12">
                       {['Who', 'Browser', 'OS', 'Started', 'Last seen', 'Status', ''].map((h) => (
                         <th key={h} className="text-left px-4 py-2 font-normal">{h}</th>
@@ -3392,13 +3449,19 @@ export function AdminPage() {
               </h2>
               <div className="border border-bg/15 overflow-x-auto mb-4">
                 <table className="w-full min-w-[900px]">
-                  <thead>
+                  <thead className="sticky top-0 bg-ink z-10">
                     <tr className="font-mono text-[10px] uppercase tracking-[0.08em] opacity-40 border-b border-bg/12">
                       <th className="text-left px-4 py-2 font-normal w-[220px]">Account</th>
                       <th className="text-left px-4 py-2 font-normal w-[100px]">Last login</th>
                       <th className="text-left px-3 py-2 font-normal w-[140px]">Role</th>
                       {(Object.keys(TAB_LABELS) as TabKey[]).filter(t => t !== 'accounts').map((t) => (
-                        <th key={t} className="text-center px-1.5 py-2 font-normal text-[9px]">{TAB_LABELS[t].slice(0, 4)}</th>
+                        <th
+                          key={t}
+                          className="text-center px-1.5 py-2 font-normal text-[10px] whitespace-nowrap"
+                          title={TAB_LABELS[t]}
+                        >
+                          {TAB_SHORT[t]}
+                        </th>
                       ))}
                       <th className="text-left px-4 py-2 font-normal">Status</th>
                     </tr>
